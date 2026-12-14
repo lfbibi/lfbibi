@@ -1,4 +1,4 @@
-# jiakuan
+# lfbibi
 
 自动检测 [VPN Gate](https://www.vpngate.net/) 的 **SSTP(TCP)** 节点可用性，用 Cloudflare Worker 实测出口 IP、国家和住宅/机房属性，最后把结果发布到 GitHub Pages，供 edgetunnel 之类的项目当作「自定义优选 IP / 订阅」使用。
 
@@ -6,9 +6,9 @@
 
 | 用途 | 地址 |
 | :--- | :--- |
-| 订阅清单（填入 edgetunnel「自定义优选 IP」） | https://lfbibi.github.io/jiakuan/nodes.txt |
-| 仪表盘 | https://lfbibi.github.io/jiakuan/ |
-| 结构化数据 | https://lfbibi.github.io/jiakuan/data.json |
+| 订阅清单（填入 edgetunnel「自定义优选 IP」） | https://lfbibi.github.io/lfbibi/nodes.txt |
+| 仪表盘 | https://lfbibi.github.io/lfbibi/ |
+| 结构化数据 | https://lfbibi.github.io/lfbibi/data.json |
 
 ## 运行方式
 
