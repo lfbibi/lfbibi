@@ -12,19 +12,19 @@
 
 ## 运行方式
 
-- **自动更新**：GitHub Actions 每 6 小时跑一轮（cron `0 */6 * * *`，UTC；北京时间约 08:00 / 14:00 / 20:00 / 02:00）。GitHub 定时任务可能延迟几分钟，偶尔丢一轮属正常，下一轮会自动补上。
-- **手动运行**：`Actions → VPN Gate Node Check → Run workflow`，可调最多检测节点数（默认 150）、并发数（默认 20）、单节点超时（默认 25 秒）。
+- **自动更新**：GitHub Actions 每 3 小时跑一轮（cron `17 */3 * * *`，UTC；北京时间约 02:17 / 05:17 / 08:17 / 11:17 / 14:17 / 17:17 / 20:17 / 23:17，错开整点避开 GitHub 定时高峰延迟）。GitHub 定时任务仍可能延迟，偶尔丢一轮属正常，下一轮会自动补上。
+- **手动运行**：`Actions → VPN Gate Node Check → Run workflow`，可调最多检测节点数（默认 0 = 全部候选）、并发数（默认 20）、单节点超时（默认 25 秒）。
 - **检测 Worker**：通过仓库 Secret `DOMAIN` 配置（只填 Worker 主机名），工作流拼成 `https://<DOMAIN>/check?sstp=vpn:vpn@<节点>` 逐个实测。
 - **发布**：检测结果生成 `public/{nodes.txt,data.json,index.html}`，由独立 deploy Job 发布到 GitHub Pages（Source = GitHub Actions）。
 
 ## 工作原理
 
 ```
-GitHub Actions（每 6 小时 / 手动）
+GitHub Actions（每 3 小时 / 手动）
         │
         ├─ 多源合并抓取 VPN Gate 节点（官方 API + GitHub 镜像，合并去重）
         ├─ 解析 OpenVPN 配置 → 只保留 proto tcp → 得到 SSTP 候选
-        ├─ (host, port) + (ip, port) 双重去重 → 按 Ping/Score 预排序 → 截取前 150 个
+        ├─ (host, port) + (ip, port) 双重去重 → 按 Ping/Score 预排序 → 默认全部检测
         ├─ 并发请求 Cloudflare Worker 实测出口（失败自动重试，遇 429 熔断）
         ├─ 优选入口池（443 + 8443 混合域名）先做 Cloudflare 探活，剔除失效入口
         └─ 生成 nodes.txt / data.json / index.html → GitHub Pages
@@ -71,7 +71,7 @@ GitHub Actions（每 6 小时 / 手动）
 | `CHECK_TIMEOUT` | `30` | 单节点检测超时（秒） |
 | `CHECK_RETRIES` | `1` | 单节点检测失败后的重试次数，`0` 表示不重试 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取（工作流默认 150） |
+| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取（工作流默认 0 = 全部） |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `50` | 每国写入 nodes.txt 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `30` | 每国写入 nodes.txt 的机房/未知节点上限 |
