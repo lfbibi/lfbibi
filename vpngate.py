@@ -1197,19 +1197,13 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             group["nodes"],
             key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
         )
+        # 清单口径：只留住宅出口，机房/未知不进 nodes.txt（data.json 仍保留全部检测结果）
         residential = [n for n in nodes if n.get("residential") == "residential"]
-        others = [n for n in nodes if n.get("residential") != "residential"]
-        res_picked = (
+        chosen = (
             residential
             if cfg.max_residential_per_country == 0
             else residential[: cfg.max_residential_per_country]
         )
-        other_picked = (
-            others
-            if cfg.max_datacenter_per_country == 0
-            else others[: cfg.max_datacenter_per_country]
-        )
-        chosen = res_picked + other_picked
         counters = {"residential": 0, "datacenter": 0, "unknown": 0}
         for node in chosen:
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
@@ -1248,7 +1242,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
 
             for line_idx, entry in enumerate(picked_entries, start=1):
                 suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
-                remark = sanitize_remark(f"{name}-{kind}-{counters[kind_key]:02d}{suffix}")
+                remark = sanitize_remark(f"TG灵风-{name}-{kind}-{counters[kind_key]:02d}{suffix}")
                 lines.append(f"{entry}#{remark}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
