@@ -418,3 +418,16 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+def test_build_openvpn_pool_matches_exported_names():
+    cfg = make_config(max_residential_per_country=50)
+    pool = vpngate.build_openvpn_pool(
+        sample_data(),
+        cfg,
+        {"a.opengw.net:443": "QUJD", "c.opengw.net:443": "REVG"},
+    )
+    # 只含住宅节点（机房 c 不进），名字与 nodes.txt 同口径；无配置的 b 被跳过
+    assert pool["count"] == 1
+    assert pool["nodes"][0]["name"] == "TG灵风-日本-住宅-01"
+    assert pool["nodes"][0]["config_b64"] == "QUJD"

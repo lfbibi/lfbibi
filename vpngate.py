@@ -7,7 +7,7 @@
   3. (host, port) + (ip, port) 双重去重 → 按 Ping/Score 预排序 → 按上限截断（保护 Worker 免费额度）
   4. 并发调用检测 Worker（仅对瞬态超时重试，遇 HTTP 429 自动熔断）
   5. 合并静态多端口三网优选域名与优选 API 端点，并发执行真 Cloudflare 探活（不消耗 Worker 额度）
-  6. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt
+  6. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt + openvpn.json（住宅落地池，含 OpenVPN 配置）
 
 配置全部来自环境变量。模板仓库约定：用户只需在仓库里配置 Secret `DOMAIN`，
 工作流会拼出检测地址；本地运行时可以直接设置 CHECK_WORKER。
@@ -663,6 +663,8 @@ class Node:
     country_code: str
     ping: int | None = None
     score: int | None = None
+    # 原始 OpenVPN 配置（base64），只用于发布 openvpn.json 落地池，不进 data.json
+    config_b64: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -711,6 +713,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
                 score=row.get("score"),
+                config_b64=config_b64,
             )
         )
     return nodes
@@ -1180,13 +1183,14 @@ def build_outputs(
     }
 
 
-def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
-    """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。"""
-    if not edge_hosts:
-        raise ConfigError("优选入口池为空，无法生成 nodes.txt")
-    lines: list[str] = []
+def iter_exported_nodes(data: dict[str, Any], cfg: Config) -> list[dict[str, Any]]:
+    """导出清单的统一选择口径：只留住宅出口、每国上限、按国家节点数排序、统一命名。
+
+    nodes.txt（SSTP 清单）与 openvpn.json（OpenVPN 落地池）共用，保证两边
+    名字一一对应（TG灵风-<国家>-住宅-<序号>，不带 -线N 后缀）。
+    """
+    exported: list[dict[str, Any]] = []
     seen_links: set[str] = set()
-    index = 0
     ordered = sorted(
         data["countries"].items(),
         key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
@@ -1197,7 +1201,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             group["nodes"],
             key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
         )
-        # 清单口径：只留住宅出口，机房/未知不进 nodes.txt（data.json 仍保留全部检测结果）
+        # 清单口径：只留住宅出口，机房/未知不进导出（data.json 仍保留全部检测结果）
         residential = [n for n in nodes if n.get("residential") == "residential"]
         chosen = (
             residential
@@ -1213,38 +1217,91 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
             counters[kind_key] += 1
             kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+            exported.append(
+                {
+                    "name": sanitize_remark(f"TG灵风-{name}-{kind}-{counters[kind_key]:02d}"),
+                    "kind_key": kind_key,
+                    "country_code": code,
+                    "node": node,
+                    "link": link,
+                }
+            )
+    return exported
 
-            latency = node.get("latency_ms")
-            is_fast = latency is not None and latency <= cfg.fast_latency_ms
-            copies = cfg.edge_per_node if (kind_key == "residential" or is_fast) else 1
-            copies = max(1, min(copies, len(edge_hosts)))
 
-            # 优先为同一节点挑选不同优选域名，避免 443/8443 重复绑定到同一个域名上
-            used_hosts: set[str] = set()
-            picked_entries: list[str] = []
-            scanned = 0
-            while len(picked_entries) < copies and scanned < len(edge_hosts):
-                candidate = edge_hosts[index % len(edge_hosts)]
-                index += 1
-                scanned += 1
-                cand_host, _ = split_host_port(candidate, 443)
-                if cand_host not in used_hosts:
-                    used_hosts.add(cand_host)
-                    picked_entries.append(candidate)
+def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
+    """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。"""
+    if not edge_hosts:
+        raise ConfigError("优选入口池为空，无法生成 nodes.txt")
+    lines: list[str] = []
+    index = 0
+    for item in iter_exported_nodes(data, cfg):
+        node = item["node"]
+        latency = node.get("latency_ms")
+        is_fast = latency is not None and latency <= cfg.fast_latency_ms
+        copies = cfg.edge_per_node if (item["kind_key"] == "residential" or is_fast) else 1
+        copies = max(1, min(copies, len(edge_hosts)))
 
-            fallback_scanned = 0
-            while len(picked_entries) < copies and fallback_scanned < len(edge_hosts):
-                candidate = edge_hosts[index % len(edge_hosts)]
-                index += 1
-                fallback_scanned += 1
-                if candidate not in picked_entries:
-                    picked_entries.append(candidate)
+        # 优先为同一节点挑选不同优选域名，避免 443/8443 重复绑定到同一个域名上
+        used_hosts: set[str] = set()
+        picked_entries: list[str] = []
+        scanned = 0
+        while len(picked_entries) < copies and scanned < len(edge_hosts):
+            candidate = edge_hosts[index % len(edge_hosts)]
+            index += 1
+            scanned += 1
+            cand_host, _ = split_host_port(candidate, 443)
+            if cand_host not in used_hosts:
+                used_hosts.add(cand_host)
+                picked_entries.append(candidate)
 
-            for line_idx, entry in enumerate(picked_entries, start=1):
-                suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
-                remark = sanitize_remark(f"TG灵风-{name}-{kind}-{counters[kind_key]:02d}{suffix}")
-                lines.append(f"{entry}#{remark}${link}")
+        fallback_scanned = 0
+        while len(picked_entries) < copies and fallback_scanned < len(edge_hosts):
+            candidate = edge_hosts[index % len(edge_hosts)]
+            index += 1
+            fallback_scanned += 1
+            if candidate not in picked_entries:
+                picked_entries.append(candidate)
+
+        for line_idx, entry in enumerate(picked_entries, start=1):
+            suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
+            remark = sanitize_remark(f"{item['name']}{suffix}")
+            lines.append(f"{entry}#{remark}${item['link']}")
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def build_openvpn_pool(
+    data: dict[str, Any], cfg: Config, config_map: dict[str, str] | None
+) -> dict[str, Any]:
+    """生成 OpenVPN 落地池：与 nodes.txt 同一批住宅节点，附原始 OpenVPN 配置（base64）。
+
+    消费方（如 LFBIBI-CF）直接拉本文件即可拿到全部住宅落地的证书，
+    不必再与 VPN Gate 官方接口的轮换子集做交集。配置是 VPN Gate 公开
+    下发的共享客户端证书，与官方 CSV 里的是同一份。
+    """
+    config_map = config_map or {}
+    nodes: list[dict[str, Any]] = []
+    for item in iter_exported_nodes(data, cfg):
+        node = item["node"]
+        config_b64 = config_map.get(f"{node['host']}:{node['port']}") or ""
+        if not config_b64:
+            continue
+        nodes.append(
+            {
+                "name": item["name"],
+                "host": node["host"],
+                "port": node["port"],
+                "country_code": item["country_code"],
+                "latency_ms": node.get("latency_ms"),
+                "config_b64": config_b64,
+            }
+        )
+    return {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "count": len(nodes),
+        "nodes": nodes,
+    }
 
 
 def atomic_write_text(path: str, text: str) -> None:
@@ -1257,12 +1314,16 @@ def atomic_write_text(path: str, text: str) -> None:
 
 
 def write_outputs(
-    data: dict[str, Any], cfg: Config, edge_hosts: list[str]
-) -> tuple[str, str, str, str]:
+    data: dict[str, Any],
+    cfg: Config,
+    edge_hosts: list[str],
+    config_map: dict[str, str] | None = None,
+) -> tuple[str, str, str, str, str, int]:
     os.makedirs(cfg.public_dir, exist_ok=True)
     data_path = os.path.join(cfg.public_dir, "data.json")
     html_path = os.path.join(cfg.public_dir, "index.html")
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
+    pool_path = os.path.join(cfg.public_dir, "openvpn.json")
 
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     data["stats"]["exported_nodes"] = len([line for line in nodes_text.splitlines() if line.strip()])
@@ -1282,7 +1343,10 @@ def write_outputs(
         )
     atomic_write_text(html_path, html)
     atomic_write_text(nodes_path, nodes_text)
-    return data_path, html_path, nodes_path, nodes_text
+    pool = build_openvpn_pool(data, cfg, config_map)
+    data["stats"]["openvpn_pool_nodes"] = pool["count"]
+    atomic_write_text(pool_path, json.dumps(pool, ensure_ascii=False, separators=(",", ":")))
+    return data_path, html_path, nodes_path, nodes_text, pool_path, pool["count"]
 
 
 def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> None:
@@ -1416,12 +1480,20 @@ def main() -> None:
         worker_requests=worker_requests,
     )
 
-    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
+    config_map = {
+        f"{node.host}:{node.port}": node.config_b64
+        for node in unique_nodes
+        if node.config_b64
+    }
+    data_path, html_path, nodes_path, nodes_text, pool_path, pool_count = write_outputs(
+        data, cfg, edge_hosts, config_map
+    )
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log("RESULT", f"可用出口 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
     log("WEBSITE", f"生成 {_display_path(data_path)}")
     log("WEBSITE", f"生成 {_display_path(html_path)}")
     log("WEBSITE", f"生成 {_display_path(nodes_path)}")
+    log("WEBSITE", f"生成 {_display_path(pool_path)}（OpenVPN 落地池 {pool_count} 个）")
     log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
     write_step_summary(data, nodes_count, cfg)
     log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")
